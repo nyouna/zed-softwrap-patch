@@ -111,3 +111,7 @@ writes nothing.
 - **Performance.** Very long lines (up to the cut-off) are laid out in one piece, so huge
   minified files may render more slowly.
 - **Tested** on Zed 1.30.2, arm64.
+
+## License
+
+[MIT](LICENSE) - covers the scripts in this repository only, not Zed itself.
