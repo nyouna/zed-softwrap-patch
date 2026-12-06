@@ -8,8 +8,8 @@ that lays out each display row cuts the row off at the full 1024 bytes. Both val
 are compile-time constants inlined into machine code, so this script finds the
 instructions by pattern and rewrites their immediates:
   * 2 sites: `movi vN.2s, #0x44, lsl #24` (512.0f) + fmul + frintp -> COLUMNS as f32
-  * 2 compiled copies of the row-layout routine, 6 sites each,
-    0x400/0x401 immediates -> 2 * COLUMNS bytes
+  * 2 compiled copies of the row-layout routine, 6-7 sites each,
+    0x400/0x401 cmp, mov and add immediates -> 2 * COLUMNS bytes
 It refuses to write anything unless it finds exactly the expected sites.
 
 Usage:
@@ -107,30 +107,50 @@ def main():
                     and (f & 0xFFFFFC00) == 0x1E24C000):
                 wrap_sites.append(i)
 
-    # ---- 2. row-layout truncation clusters ----
+    # ---- 2. row-layout truncation: find the functions, then every 1024 immediate in them ----
+    # Anchor: `cmp x, #0x400; cset w, hi; [up to 2 other insns]; cmp x, #0x401; b.lo`
+    # (the "line exceeded max len" test), with the UTF-8 char-boundary loop
+    # (`cmn w, #0x41`) shortly after.
+    def kind(j):
+        x = ins[j]
+        if is_cmp(x, 0x400):
+            return "cmp"
+        if is_cmp(x, 0x401):
+            return "cmp401"
+        if is_mov400(x):
+            return "mov"
+        if (x & 0x7FFFFC00) == 0x11100000:  # add w/x, w/x, #0x400 (sh=0)
+            return "add"
+        if (x & 0x7FFFFC00) in (0x51100000, 0x31100000, 0x71100000):
+            return "unknown"  # sub/adds/subs #0x400 etc.: present but not understood
+        return None
+
+    funcs = {}
+    for i in range(n - 48):
+        if not (is_cmp(ins[i], 0x400) and is_cset_hi(ins[i + 1])):
+            continue
+        j = next((j for j in range(i + 2, i + 5) if is_cmp(ins[j], 0x401) and is_bcond(ins[j + 1], LO)), None)
+        if j is None or not any((y & 0xFFFFFC1F) == 0x3101041F for y in ins[j:j + 48]):
+            continue
+        k = bisect.bisect_right(starts, addr_of(i)) - 1
+        funcs.setdefault((starts[k], starts[k + 1]), []).append(i)
+
     clusters = []
-    for i in range(n - 32):
-        if not (is_cmp(ins[i], 0x400) and is_cset_hi(ins[i + 1]) and is_cmp(ins[i + 2], 0x401)
-                and is_bcond(ins[i + 3], LO) and is_cmp(ins[i + 4], 0x400) and is_bcond(ins[i + 5], NE)):
-            continue
-        s5 = next((j for j in range(i + 6, i + 24) if is_mov400(ins[j])), None)
-        s6 = next((j for j in range(s5 + 1, s5 + 12) if is_cmp(ins[j], 0x400)
-                   and is_bcond(ins[j + 1], EQ)), None) if s5 else None
-        if s6 is None:
-            continue
-        a0 = addr_of(i)
-        k = bisect.bisect_right(starts, a0) - 1
-        f0, f1 = starts[k], starts[k + 1]
+    for (f0, f1), anchors in funcs.items():
         i0, i1 = (f0 - taddr) // 4, (f1 - taddr) // 4
-        others = [j for j in range(i0, i1) if is_cmp(ins[j], 0x400) and j not in (i, i + 4, s6)]
-        if len(others) != 1 or not is_bcond(ins[others[0] + 1], LS):
-            continue
-        clusters.append(dict(func=(f0, f1), s1=others[0], s2=i, s3=i + 2, s3b=i + 3, s4=i + 4, s5=s5, s6=s6))
+        sites = [(j, kind(j)) for j in range(i0, i1) if kind(j)]
+        kinds = [s[1] for s in sites]
+        bad = [hex(addr_of(j)) for j, kd in sites
+               if kd == "unknown" or (kd == "cmp401" and not is_bcond(ins[j + 1], LO))]
+        if len(anchors) != 1 or bad or kinds.count("mov") != 1 or kinds.count("cmp") + kinds.count("cmp401") < 4:
+            die(f"row-layout function {hex(f0)} has an unexpected shape (anchors={len(anchors)}, "
+                f"sites={kinds}, not understood={bad}) - nothing written")
+        clusters.append(dict(func=(f0, f1), sites=sites))
 
     print(f"wrap-width sites: {[hex(addr_of(i)) for i in wrap_sites]}")
     for c in clusters:
         print(f"row-layout copy {hex(c['func'][0])}..{hex(c['func'][1])}: "
-              + ", ".join(f"{k}={hex(addr_of(v))}" for k, v in c.items() if k != 'func'))
+              + ", ".join(f"{kd}@{hex(addr_of(j))}" for j, kd in c["sites"]))
     if len(wrap_sites) != 2 or len(clusters) != 2:
         die(f"expected 2 wrap sites and 2 row-layout copies, found {len(wrap_sites)} and "
             f"{len(clusters)}; this Zed build differs - nothing written")
@@ -140,25 +160,30 @@ def main():
     assert limit % 0x1000 == 0 and limit >> 12 <= 0xFFF
     print(f"patching: wrap at {cols} columns, render truncation at {limit} bytes")
 
-    def set_cmp(i, cond_fix=None):
+    def set_imm12(i):
+        # cmp/add ?, #L>>12, lsl #12
         x = ins[i]
-        ins[i] = (x & ~((0xFFF << 10) | (1 << 22))) | (1 << 22) | ((limit >> 12) << 10)  # cmp ?, #L>>12, lsl #12
+        ins[i] = (x & ~((0xFFF << 10) | (1 << 22))) | (1 << 22) | ((limit >> 12) << 10)
 
     for i in wrap_sites:
         imm8 = COLUMN_CHOICES[cols]
         x = ins[i] & ~((7 << 16) | (31 << 5))
         ins[i] = x | (((imm8 >> 5) & 7) << 16) | ((imm8 & 31) << 5)
     for c in clusters:
-        for k in ("s1", "s2", "s3", "s4", "s6"):
-            set_cmp(c[k])
-        # s3 was `cmp #0x401; b.lo` (x <= 0x400). L+1 is not encodable, so use `cmp #L; b.ls`.
-        ins[c["s3b"]] = (ins[c["s3b"]] & ~0xF) | LS
-        x = ins[c["s5"]] & ~((3 << 21) | (0xFFFF << 5))
-        if limit <= 0xFFFF:
-            ins[c["s5"]] = x | (limit << 5)
-        else:
-            assert limit % 0x10000 == 0
-            ins[c["s5"]] = x | (1 << 21) | ((limit >> 16) << 5)
+        for j, kd in c["sites"]:
+            if kd in ("cmp", "add"):
+                set_imm12(j)
+            elif kd == "cmp401":
+                # `cmp #0x401; b.lo` means x <= 0x400. L+1 is not encodable, so use `cmp #L; b.ls`.
+                set_imm12(j)
+                ins[j + 1] = (ins[j + 1] & ~0xF) | LS
+            elif kd == "mov":
+                x = ins[j] & ~((3 << 21) | (0xFFFF << 5))
+                if limit <= 0xFFFF:
+                    ins[j] = x | (limit << 5)
+                else:
+                    assert limit % 0x10000 == 0
+                    ins[j] = x | (1 << 21) | ((limit >> 16) << 5)
 
     if a.dry_run:
         print("dry run - nothing written")

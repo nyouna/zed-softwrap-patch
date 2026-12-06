@@ -3,7 +3,7 @@
 A small script that patches a **copy** of the [Zed](https://zed.dev) editor on macOS (Apple Silicon)
 so that `"soft_wrap": "none"` really means no wrapping.
 
-Zed (tested on 1.30.2) still wraps lines at **512 columns** when soft wrap is turned off, and
+Zed (tested on 1.30.2 and 1.31.0) still wraps lines at **512 columns** when soft wrap is turned off, and
 it cuts every display row off at **1024 bytes**. Both numbers are built into the app and there
 is no setting for them. This script raises them to **131,072 columns** and **262,144 bytes** (by default).
 
@@ -76,15 +76,18 @@ of fixed addresses:
    512.0 x the character width, rounded up. On arm64 that is a `movi vN.2s, #0x44, lsl #24`
    (512.0 as a float) followed by `fmul` and `frintp`. The script changes the immediate to the
    chosen column count.
-2. **Row cut-off (2 compiled copies x 6 sites).** The code that lays out each display row compares
-   the row length against 1024 (`cmp ..., #0x400`, `cmp ..., #0x401`, `mov ..., #0x400`). The script
-   rewrites them to the new limit. `#0x401 / b.lo` (that is, `<= 1024`) is rewritten as
-   `#limit / b.ls`, because `limit + 1` cannot be encoded.
-3. Function boundaries come from the binary's `LC_FUNCTION_STARTS` table, used to make sure each
-   cluster sits in the expected function.
+2. **Row cut-off (2 compiled copies).** The code that lays out each display row compares the row
+   length against 1024. The script finds each compiled copy of that routine by a fixed anchor
+   (`cmp #0x400` / `cset hi` / `cmp #0x401` / `b.lo`, followed by the UTF-8 character-boundary loop),
+   then rewrites every 1024 immediate inside that function: `cmp #0x400`, `cmp #0x401`,
+   `mov #0x400` and `add #0x400` (6-7 sites per copy, depending on the Zed version).
+   `cmp #0x401 / b.lo` (that is, `<= 1024`) becomes `cmp #limit / b.ls`, because `limit + 1`
+   cannot be encoded.
+3. Function boundaries come from the binary's `LC_FUNCTION_STARTS` table.
 
-The script writes **only** if it finds exactly 2 wrap sites and 2 complete row-layout clusters.
-Otherwise it stops and leaves the file untouched.
+The script writes **only** if it finds exactly 2 wrap sites and 2 row-layout functions, each with
+exactly one anchor, one `mov`, at least 4 compares and no 1024 immediate of a form it does not
+understand. Otherwise it stops and leaves the file untouched.
 
 Both limits need raising. If only the wrap width changed, rows longer than 1024 bytes would be
 cut off instead of wrapped.
@@ -110,7 +113,7 @@ writes nothing.
   The `zed` command-line tool may still open the original app.
 - **Performance.** Very long lines (up to the cut-off) are laid out in one piece, so huge
   minified files may render more slowly.
-- **Tested** on Zed 1.30.2, arm64.
+- **Tested** on Zed 1.30.2 and 1.31.0, arm64.
 
 ## License
 
