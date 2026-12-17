@@ -3,7 +3,7 @@
 A small script that patches a **copy** of the [Zed](https://zed.dev) editor on macOS (Apple Silicon)
 so that `"soft_wrap": "none"` really means no wrapping.
 
-Zed (tested on 1.30.2 and 1.31.0) still wraps lines at **512 columns** when soft wrap is turned off, and
+Zed (tested on 1.30.2, 1.31.0 and 1.33.0) still wraps lines at **512 columns** when soft wrap is turned off, and
 it cuts every display row off at **1024 bytes**. Both numbers are built into the app and there
 is no setting for them. This script raises them to **131,072 columns** and **262,144 bytes** (by default).
 
@@ -113,7 +113,7 @@ writes nothing.
   The `zed` command-line tool may still open the original app.
 - **Performance.** Very long lines (up to the cut-off) are laid out in one piece, so huge
   minified files may render more slowly.
-- **Tested** on Zed 1.30.2 and 1.31.0, arm64.
+- **Tested** on Zed 1.30.2, 1.31.0 and 1.33.0, arm64.
 
 ## License
 
